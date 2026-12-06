@@ -1,0 +1,17 @@
+# Tests for the workflows in this repo (node --test test/*.test.mjs). Runs the real secret-scan step in throwaway repos.
+name: Test
+on:
+  pull_request: {}
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: node --test test/*.test.mjs
