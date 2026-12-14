@@ -23,6 +23,16 @@ function scanScript() {
   return out.join("\n");
 }
 
+test("runs-on is required and has no default: a caller states its runner, or fails loudly", () => {
+  // A default cannot tell a public repository (GitHub's runner, free) from a private one (billed),
+  // so a default silently chose the billed runner for every caller that said nothing. Required makes
+  // a caller that forgets fail at once instead of quietly spending minutes.
+  const block = /runs-on:\n(?:\s+#.*\n)*\s+description:[^\n]*\n\s+type: string\n\s+required: true\n/;
+  assert.match(wf, block, "runs-on must be `required: true` with no `default:` after it");
+  const runsOnInput = wf.slice(wf.indexOf("      runs-on:"), wf.indexOf("      fail-on-finding:"));
+  assert.doesNotMatch(runsOnInput, /default:/, "runs-on must carry no default");
+});
+
 test("it reports only by default: continue-on-error on the steps, a gate only when a caller asks", () => {
   assert.match(wf, /fail-on-finding:[\s\S]*?default: false/);
   assert.match(wf, /^ {8}continue-on-error: \$\{\{ !inputs\.fail-on-finding \}\}$/m);
