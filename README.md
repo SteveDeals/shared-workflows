@@ -31,9 +31,12 @@ permissions:
 jobs:
   secret-scan:
     uses: SteveDeals/shared-workflows/.github/workflows/secret-scan.yml@<commit sha>
+    with:
+      runs-on: '"ubuntu-latest"'          # a public repository
+      # runs-on: '["self-hosted","<label>"]'   # a private repository, on its own runner
 ```
 
-Inputs: `runs-on` (JSON, default `"ubuntu-latest"`), `fail-on-finding` (default `false`). The check is named `secret-scan / Secret scan (report only)`.
+Inputs: `runs-on` (JSON, **required** — there is no default, so each caller states its runner), `fail-on-finding` (default `false`). The check is named `secret-scan / Secret scan (report only)`.
 
 **Runner.** A public repository must use GitHub's own runner (the default). Never pass a self-hosted runner from a public repository: a pull request from a fork would run on that machine. A private repository may pass its own (`'["self-hosted","<label>"]'`).
 
