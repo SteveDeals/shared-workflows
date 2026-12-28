@@ -45,7 +45,7 @@ Inputs: `runs-on` (JSON, **required** — there is no default, so each caller st
 Builds an app's image, pushes it to ghcr.io, and tells the app's host to run it. It runs **only on a push to the caller's default branch**: on anything else both jobs are skipped, so a caller that forgets its own `if:` cannot deploy a pull request.
 
 1. **publish**: checks every input first, then `docker build` with `--build-arg APP_REVISION=<sha>` and the OCI labels `source` and `revision`; tags `<image>:<sha>` and `<image>:<branch>`; logs in to ghcr.io with the caller's `GITHUB_TOKEN` (on stdin); pushes both tags; then always logs out and removes the local tags. Docker's config lives in the job's own temp folder.
-2. **deploy**: runs `deploy-command` as an argv array with `<app> <sha>` on the end (no shell reads the words, nothing is `eval`ed). If the command fails, the job fails. Then, when `health-url` is set, it asks that URL up to 24 times, 5 s apart (about two minutes): it must answer 2xx, and if the answer is JSON with a `revision` field, that must be the deployed sha.
+2. **deploy**: runs `deploy-command` as an argv array with `<app> <sha>` on the end (no shell reads the words, nothing is `eval`ed). If the command fails, the job fails. Then, when `health-url` is set, it asks that URL up to 24 times, 5 s apart, each try with a 5 s limit (two to four minutes in all): it must answer 2xx, and if the answer is JSON with a `revision` field, that must be the deployed sha.
 
 **Rollback is the deploy command's job.** The command on the host must check the app, put the previous version back by itself when the deploy fails, and exit non-zero. This workflow does not roll back.
 
@@ -80,7 +80,7 @@ jobs:
 | `app` | **required** | the app name given to the deploy command: `^[a-z0-9][a-z0-9-]{0,62}$` |
 | `image` | **required** | `ghcr.io/<owner>/<name>`, lowercase, no tag, no digest |
 | `deploy-command` | **required** | a JSON array of words; `<app> <sha>` are added on the end |
-| `health-url` | default empty | an `https://` URL checked after the deploy; empty = no check |
+| `health-url` | default empty | an `https://` URL checked after the deploy; empty = no check. Leave it empty when the runner cannot reach the app's public address (a runner on the same host behind a network wall, say): the deploy command's own health check, and its rollback, then decide. |
 | `context` | default `.` | the build context, inside the repository |
 | `dockerfile` | default `Dockerfile` | the Dockerfile, from the repository root |
 | `build-args` | default empty | extra `NAME=value` lines. Never a secret: build args stay in the image |
