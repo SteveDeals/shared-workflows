@@ -290,3 +290,49 @@ test("health: the real wait is bounded at about two minutes", () => {
   assert.match(s, /wait=5\b/);
   assert.match(s, /--max-time 5\b/);
 });
+
+// ---- the build secret: a file the build reads, never an argument, never left behind ----
+function fakeDocker() {
+  const d = mkdtempSync(join(tmpdir(), "pd-docker-"));
+  const log = join(d, "calls");
+  // Records each call's words, and the content and mode of any --secret src= file while the build runs.
+  writeFileSync(join(d, "docker"), `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${log}"
+for a in "$@"; do case "$a" in id=*,src=*) f="\${a#*,src=}"; printf 'SECRET=%s MODE=%s\\n' "$(cat "$f")" "$(stat -c %a "$f")" >> "${log}"; echo "$f" > "${log}.path";; esac; done
+`, { mode: 0o755 });
+  return { dir: d, log };
+}
+const BUILD_ENV = { SHA, IMAGE: "ghcr.io/owner/repo", BRANCH: "main", SOURCE_URL: "https://github.com/o/r", CONTEXT: ".", DOCKERFILE: "Dockerfile", BUILD_ARGS: "" };
+
+test("build: with a build secret, docker gets it as a 600 file by id, never as an argument, and the file is gone after", async () => {
+  const f = fakeDocker();
+  const r = await run(stepScript("Build"), { ...BUILD_ENV, PATH: `${f.dir}:${process.env.PATH}`, BUILD_SECRET: "s3cr3t-value", BUILD_SECRET_ID: "app_kit_read_token" });
+  assert.equal(r.status, 0, r.stderr);
+  const calls = readFileSync(f.log, "utf8");
+  assert.match(calls, /--secret id=app_kit_read_token,src=\S+/);
+  assert.match(calls, /SECRET=s3cr3t-value MODE=600/);
+  const firstLine = calls.split("\n")[0];
+  assert.doesNotMatch(firstLine, /s3cr3t-value/, "the secret is never a docker argument");
+  assert.doesNotMatch(r.stdout + r.stderr, /s3cr3t-value/, "the secret is never printed");
+  assert.equal(existsSync(readFileSync(f.log + ".path", "utf8").trim()), false, "the secret file is removed after the build");
+});
+
+test("build: with no build secret, no --secret is passed", async () => {
+  const f = fakeDocker();
+  const r = await run(stepScript("Build"), { ...BUILD_ENV, PATH: `${f.dir}:${process.env.PATH}`, BUILD_SECRET: "", BUILD_SECRET_ID: "" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(readFileSync(f.log, "utf8"), /--secret/);
+});
+
+test("check inputs: a bad build-secret-id is refused", async () => {
+  for (const id of ["Bad-Id", "a b", "x,src=/etc/passwd", "a".repeat(65)]) {
+    assert.notEqual((await checkInputs({ BUILD_SECRET_ID: id })).status, 0, id);
+  }
+  assert.equal((await checkInputs({ BUILD_SECRET_ID: "app_kit_read_token" })).status, 0);
+});
+
+test("the build secret is a workflow_call secret, optional, and reaches only the Build step", () => {
+  assert.match(wf, /\n {4}secrets:\n {6}build-secret:\n(?: {8}.*\n)*? {8}required: false\n/);
+  assert.equal(wf.split("secrets.build-secret").length - 1, 1, "used once");
+  assert.match(wf, /- name: Build\n {8}env:\n(?: {10}.*\n)*? {10}BUILD_SECRET: \$\{\{ secrets\.build-secret \}\}\n/);
+});
