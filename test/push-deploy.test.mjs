@@ -91,7 +91,8 @@ test("least privilege: contents read at the top, packages write on publish only,
   assert.match(publish, /\n {4}permissions:\n {6}contents: read\n {6}packages: write\n/);
   assert.match(deploy, /\n {4}permissions: \{\}\n/);
   assert.equal((wf.match(/: write/g) || []).length, 1, "packages: write is the only write");
-  assert.doesNotMatch(wf, /secrets\.(?!GITHUB_TOKEN\b)/, "no secret but the caller's GITHUB_TOKEN");
+  assert.doesNotMatch(wf, /secrets\.(?!GITHUB_TOKEN\b|build-secret\b)/, "no secret but GITHUB_TOKEN and the optional build secret");
+  assert.doesNotMatch(deploy, /secrets\./, "the deploy job sees no secret");
 });
 
 test("both jobs run only on a push to the default branch; deploy needs publish", () => {
