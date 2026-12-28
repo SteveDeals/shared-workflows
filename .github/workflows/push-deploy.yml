@@ -1,0 +1,234 @@
+# =============================================================================
+# push-deploy.yml — build an app's image, push it, and tell its host to run it (reusable).
+# =============================================================================
+#
+# A reusable workflow: an app repository calls it from its CI, pinned to a commit of this repository
+# (README.md has the caller). It holds no secret and knows no host: every host-specific value is an input.
+#
+# WHAT IT DOES, on a push to the caller's default branch only (both jobs are skipped on anything else):
+#   publish  docker build (build arg APP_REVISION=<sha>, OCI labels source + revision), tags <image>:<sha> and
+#            <image>:<branch>, logs in to ghcr.io with the caller's GITHUB_TOKEN, pushes both tags, then
+#            always logs out and removes the local tags. Docker's config lives in this job's own temp folder.
+#   deploy   runs the caller's deploy command as an argv array with <app> <sha> on the end, then (when
+#            health-url is set) checks that the app answers 2xx and, if it says, the deployed revision.
+#
+# WHAT IT IS NOT. It does not roll back. The deploy command must check the app and put the previous version
+# back by itself when the deploy fails, and exit non-zero; this workflow then fails the job.
+#
+# The guard is here, not in the caller, so a caller that forgets it cannot deploy a pull request.
+# Order and overlap of deploys is the caller's: give the calling workflow a `concurrency` group.
+name: Push deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        # REQUIRED, AND WITH NO DEFAULT ON PURPOSE (as in secret-scan.yml). A default cannot tell a public
+        # repository from a private one, where GitHub's runners are billed, and a deploy needs a runner
+        # that can reach the host anyway. Each caller states its runner; one that forgets fails at once.
+        description: 'The runner, as JSON: ["self-hosted","<label>"] (the runner that may run the deploy command).'
+        type: string
+        required: true
+      app:
+        description: 'The app name passed to the deploy command: ^[a-z0-9][a-z0-9-]{0,62}$.'
+        type: string
+        required: true
+      image:
+        description: 'The image without a tag, on ghcr.io: ghcr.io/<owner>/<name>, lowercase.'
+        type: string
+        required: true
+      deploy-command:
+        description: 'The deploy command as a JSON array of words, e.g. ["sudo","-n","-u","<user>","/usr/local/bin/<deploy>"]. <app> <sha> are added on the end.'
+        type: string
+        required: true
+      health-url:
+        description: 'Optional https:// URL checked after the deploy: it must answer 2xx, and a JSON "revision" field must be the sha.'
+        type: string
+        default: ''
+      context:
+        description: 'The docker build context, relative to the repository root.'
+        type: string
+        default: '.'
+      dockerfile:
+        description: 'The Dockerfile, relative to the repository root.'
+        type: string
+        default: 'Dockerfile'
+      build-args:
+        description: 'Optional extra build args, one NAME=value per line. Never a secret: build args stay in the image.'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: Publish image
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ inputs.image }}
+      SHA: ${{ github.sha }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check inputs
+        # Every input is checked before anything is built, so a bad deploy command never follows a push.
+        env:
+          APP: ${{ inputs.app }}
+          DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+          HEALTH_URL: ${{ inputs.health-url }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          set -euo pipefail
+          bad=0
+          no() { echo "::error::push-deploy: $*"; bad=1; }
+          [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || no "app must match ^[a-z0-9][a-z0-9-]{0,62}\$ (got '$APP')"
+          [[ "$IMAGE" =~ ^ghcr\.io(/[a-z0-9]+([._-][a-z0-9]+)*){2,}$ ]] || no "image must be ghcr.io/<owner>/<name>, lowercase, with no tag or digest (got '$IMAGE')"
+          if [ -n "${BRANCH:-}" ] && [[ ! "$BRANCH" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            no "the branch name '$BRANCH' cannot be an image tag"
+          fi
+          command -v jq >/dev/null || no "jq is not on this runner"
+          jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0 and (explode | all(. != 0)))' \
+            >/dev/null 2>&1 <<<"$DEPLOY_COMMAND" || no "deploy-command must be a JSON array of non-empty strings"
+          if [ -n "$HEALTH_URL" ] && [[ ! "$HEALTH_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+            no "health-url must be https://<host>/<path> (got '$HEALTH_URL')"
+          fi
+          for p in "$CONTEXT" "$DOCKERFILE"; do
+            if [[ ! "$p" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || [[ "/$p/" == */../* ]]; then
+              no "'$p' must be a path inside the repository (no leading /, no ..)"
+            fi
+          done
+          [ -d "$CONTEXT" ] || no "no build context folder '$CONTEXT'"
+          [ -f "$DOCKERFILE" ] || no "no Dockerfile '$DOCKERFILE'"
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || no "a build arg is NAME=value, one per line (got '${line%%=*}')"
+            [[ "$line" == APP_REVISION=* ]] && no "APP_REVISION is set by this workflow"
+          done <<<"$BUILD_ARGS"
+          [ "$bad" = 0 ] || exit 1
+          echo "inputs: ok"
+      - name: Isolate Docker config
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/docker"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          set -euo pipefail
+          extra=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && extra+=(--build-arg "$line")
+          done <<<"$BUILD_ARGS"
+          docker build \
+            --build-arg "APP_REVISION=$SHA" "${extra[@]}" \
+            --label "org.opencontainers.image.source=$SOURCE_URL" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            -f "$DOCKERFILE" \
+            -t "$IMAGE:$SHA" -t "$IMAGE:$BRANCH" \
+            "$CONTEXT"
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$SHA"
+          docker push "$IMAGE:$BRANCH"
+      - name: Log out and prune
+        if: always()
+        run: |
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker image rm "$IMAGE:$SHA" "$IMAGE:$BRANCH" >/dev/null 2>&1 || true
+          docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+
+  deploy:
+    name: Deploy
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: [publish]
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      SHA: ${{ github.sha }}
+    steps:
+      - name: Deploy
+        # The command runs as an argv array: no shell reads its words, so a word with spaces stays one word.
+        env:
+          APP: ${{ inputs.app }}
+          DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::deploy: $*"; exit 1; }
+          [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "app must match ^[a-z0-9][a-z0-9-]{0,62}\$"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the commit must be a full 40-character sha"
+          command -v jq >/dev/null || fail "jq is not on this runner"
+          jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0 and (explode | all(. != 0)))' \
+            >/dev/null 2>&1 <<<"$DEPLOY_COMMAND" || fail "deploy-command must be a JSON array of non-empty strings"
+          n="$(jq length <<<"$DEPLOY_COMMAND")"
+          cmd=()
+          for ((i = 0; i < n; i++)); do
+            w="$(jq -j --argjson i "$i" '.[$i], "."' <<<"$DEPLOY_COMMAND")"   # the "." keeps a trailing newline
+            cmd+=("${w%.}")
+          done
+          cmd+=("$APP" "$SHA")
+          printf 'deploy:'; printf ' %q' "${cmd[@]}"; echo
+          "${cmd[@]}" || fail "the deploy command failed (exit $?); rolling back is that command's job"
+      - name: Health check
+        # About two minutes: 24 tries, 5 s apart (at most 5 s each). PUSH_DEPLOY_TEST=1 is for this repo's tests
+        # only (a caller cannot set a step's env): it also takes http://127.0.0.1 and a shorter wait.
+        env:
+          HEALTH_URL: ${{ inputs.health-url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HEALTH_URL" ]; then echo "health: no health-url given; nothing to check"; exit 0; fi
+          tries=24
+          wait=5
+          proto="=https"
+          if [ "${PUSH_DEPLOY_TEST:-}" = 1 ]; then
+            tries="${PUSH_DEPLOY_TEST_TRIES:-$tries}"
+            wait="${PUSH_DEPLOY_TEST_WAIT:-$wait}"
+            if [[ "$HEALTH_URL" =~ ^http://127\.0\.0\.1:[0-9]+/ ]]; then proto="=http"; fi
+          fi
+          if [ "$proto" = "=https" ] && [[ ! "$HEALTH_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+            echo "::error::health: health-url must be https://<host>/<path> (got '$HEALTH_URL')"; exit 1
+          fi
+          body="$RUNNER_TEMP/health-body"
+          last=""
+          for ((i = 1; i <= tries; i++)); do
+            code="$(curl -sS --proto "$proto" --max-time 5 -o "$body" -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)" || code=000
+            if [[ "$code" == 2?? ]]; then
+              rev="$(jq -r 'if type == "object" and .revision != null then (.revision | tostring) else empty end' "$body" 2>/dev/null || true)"
+              if [ -z "$rev" ] || [ "$rev" = "$SHA" ]; then
+                echo "health: $HEALTH_URL answered $code${rev:+, revision $rev}"; exit 0
+              fi
+              last="answered $code with revision $rev, expected $SHA"
+            else
+              last="answered $code"
+            fi
+            echo "health: try $i/$tries: $last"
+            if [ "$i" -lt "$tries" ]; then sleep "$wait"; fi
+          done
+          echo "::error::health: $HEALTH_URL $last (after $tries tries)"
+          exit 1
