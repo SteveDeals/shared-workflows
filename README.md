@@ -40,5 +40,54 @@ Inputs: `runs-on` (JSON, **required** — there is no default, so each caller st
 
 **Runner.** A public repository must use GitHub's own runner (the default). Never pass a self-hosted runner from a public repository: a pull request from a fork would run on that machine. A private repository may pass its own (`'["self-hosted","<label>"]'`).
 
+## Push deploy: `.github/workflows/push-deploy.yml`
+
+Builds an app's image, pushes it to ghcr.io, and tells the app's host to run it. It runs **only on a push to the caller's default branch**: on anything else both jobs are skipped, so a caller that forgets its own `if:` cannot deploy a pull request.
+
+1. **publish**: checks every input first, then `docker build` with `--build-arg APP_REVISION=<sha>` and the OCI labels `source` and `revision`; tags `<image>:<sha>` and `<image>:<branch>`; logs in to ghcr.io with the caller's `GITHUB_TOKEN` (on stdin); pushes both tags; then always logs out and removes the local tags. Docker's config lives in the job's own temp folder.
+2. **deploy**: runs `deploy-command` as an argv array with `<app> <sha>` on the end (no shell reads the words, nothing is `eval`ed). If the command fails, the job fails. Then, when `health-url` is set, it asks that URL up to 24 times, 5 s apart (about two minutes): it must answer 2xx, and if the answer is JSON with a `revision` field, that must be the deployed sha.
+
+**Rollback is the deploy command's job.** The command on the host must check the app, put the previous version back by itself when the deploy fails, and exit non-zero. This workflow does not roll back.
+
+### Add it to a repository
+In the app's CI workflow, after its tests. Pin this repo by commit SHA:
+
+```yaml
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # a deploy is never cut off half way
+
+jobs:
+  # … lint, test, a gate job …
+  deploy:
+    needs: [ci-gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'   # optional: the workflow checks this too
+    permissions:
+      contents: read
+      packages: write          # to push the image to ghcr.io
+    uses: SteveDeals/shared-workflows/.github/workflows/push-deploy.yml@<commit sha>
+    with:
+      runs-on: '["self-hosted","<label>"]'
+      app: <app>
+      image: ghcr.io/<owner>/<name>
+      deploy-command: '["sudo","-n","-u","<user>","/usr/local/bin/<deploy-script>"]'
+      health-url: https://<app host>/healthz
+```
+
+| input | | what |
+|---|---|---|
+| `runs-on` | **required**, JSON, no default | the runner that builds and may run the deploy command, e.g. `'["self-hosted","<label>"]'` |
+| `app` | **required** | the app name given to the deploy command: `^[a-z0-9][a-z0-9-]{0,62}$` |
+| `image` | **required** | `ghcr.io/<owner>/<name>`, lowercase, no tag, no digest |
+| `deploy-command` | **required** | a JSON array of words; `<app> <sha>` are added on the end |
+| `health-url` | default empty | an `https://` URL checked after the deploy; empty = no check |
+| `context` | default `.` | the build context, inside the repository |
+| `dockerfile` | default `Dockerfile` | the Dockerfile, from the repository root |
+| `build-args` | default empty | extra `NAME=value` lines. Never a secret: build args stay in the image |
+
+**Permissions.** The calling job must grant `contents: read` and `packages: write` (the workflow can only use what the caller grants). The deploy job itself gets no token rights. The runner needs `docker`, `jq` and `curl`.
+
+**Runner.** Use your own runner, on a private repository only: a deploy command runs on it.
+
 ## Tests
-`node --test test/*.test.mjs` (the Test workflow runs it): the rules above, and the real scan step in throwaway git repositories.
+`node --test test/*.test.mjs` (the Test workflow runs it): the rules above, the real scan step in throwaway git repositories, and the real push-deploy steps (the input check, the deploy step with a fake command, the health check against a local server). Only the tests set `PUSH_DEPLOY_TEST=1`: it lets the health check use `http://127.0.0.1` and a short wait.
