@@ -84,6 +84,22 @@ jobs:
 | `context` | default `.` | the build context, inside the repository |
 | `dockerfile` | default `Dockerfile` | the Dockerfile, from the repository root |
 | `build-args` | default empty | extra `NAME=value` lines. Never a secret: build args stay in the image |
+| `build-secret-id` | default empty | the id the Dockerfile reads the build secret by (`RUN --mount=type=secret,id=<id>`); `^[a-z0-9_]{1,64}$` |
+
+Secret (optional): `build-secret`, for a build that needs one (a read token for a private package, say). docker gets it as a file by `build-secret-id` (a 600 file in the job's temp folder, removed when the step ends), never as a build arg, so it stays out of the image and its history. Set both or neither. Only the build step sees it; the deploy job sees no secret. The caller passes it as:
+
+```yaml
+    secrets:
+      build-secret: ${{ secrets.<YOUR_SECRET> }}
+    with:
+      build-secret-id: <id>
+```
+
+The Dockerfile reads it in the one `RUN` that needs it, and leaves nothing of it in the layer:
+
+```dockerfile
+RUN --mount=type=secret,id=<id> <command that reads /run/secrets/<id>>
+```
 
 **Permissions.** The calling job must grant `contents: read` and `packages: write` (the workflow can only use what the caller grants). The deploy job itself gets no token rights. The runner needs `docker`, `jq` and `curl`.
 

@@ -57,6 +57,16 @@ on:
         description: 'Optional extra build args, one NAME=value per line. Never a secret: build args stay in the image.'
         type: string
         default: ''
+      build-secret-id:
+        description: 'Optional: the id the Dockerfile reads the build secret by (RUN --mount=type=secret,id=<id>): ^[a-z0-9_]{1,64}$. Set it with the build-secret secret.'
+        type: string
+        default: ''
+    secrets:
+      build-secret:
+        # A secret the image build needs (a read token for a private package, say). docker gets it as a file
+        # by build-secret-id, never as a build arg, so it stays out of the image and its history.
+        description: 'Optional secret for the image build, read in the Dockerfile with RUN --mount=type=secret,id=<build-secret-id>.'
+        required: false
 
 permissions:
   contents: read
@@ -91,6 +101,7 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           BUILD_ARGS: ${{ inputs.build-args }}
+          BUILD_SECRET_ID: ${{ inputs.build-secret-id }}
         run: |
           set -euo pipefail
           bad=0
@@ -118,6 +129,9 @@ jobs:
             [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || no "a build arg is NAME=value, one per line (got '${line%%=*}')"
             [[ "$line" == APP_REVISION=* ]] && no "APP_REVISION is set by this workflow"
           done <<<"$BUILD_ARGS"
+          if [ -n "${BUILD_SECRET_ID:-}" ] && [[ ! "$BUILD_SECRET_ID" =~ ^[a-z0-9_]{1,64}$ ]]; then
+            no "build-secret-id must match ^[a-z0-9_]{1,64}\$"
+          fi
           [ "$bad" = 0 ] || exit 1
           echo "inputs: ok"
       - name: Isolate Docker config
@@ -131,12 +145,24 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           BUILD_ARGS: ${{ inputs.build-args }}
+          BUILD_SECRET_ID: ${{ inputs.build-secret-id }}
+          BUILD_SECRET: ${{ secrets.build-secret }}
         run: |
           set -euo pipefail
           extra=()
           while IFS= read -r line; do
             [ -n "$line" ] && extra+=(--build-arg "$line")
           done <<<"$BUILD_ARGS"
+          # The build secret: a 600 file in the job's temp folder, handed to docker by id, removed on any exit.
+          if [ -n "${BUILD_SECRET:-}" ] || [ -n "${BUILD_SECRET_ID:-}" ]; then
+            [ -n "${BUILD_SECRET:-}" ] || { echo "::error::push-deploy: build-secret-id is set but the build-secret secret is empty"; exit 1; }
+            [ -n "${BUILD_SECRET_ID:-}" ] || { echo "::error::push-deploy: the build-secret secret is set but build-secret-id is empty"; exit 1; }
+            secret_file="$(umask 077 && mktemp "$RUNNER_TEMP/build-secret.XXXXXX")"
+            trap 'rm -f -- "$secret_file"' EXIT
+            printf '%s' "$BUILD_SECRET" > "$secret_file"
+            unset BUILD_SECRET
+            extra+=(--secret "id=$BUILD_SECRET_ID,src=$secret_file")
+          fi
           docker build \
             --build-arg "APP_REVISION=$SHA" "${extra[@]}" \
             --label "org.opencontainers.image.source=$SOURCE_URL" \
