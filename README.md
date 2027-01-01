@@ -105,5 +105,38 @@ RUN --mount=type=secret,id=<id> <command that reads /run/secrets/<id>>
 
 **Runner.** Use your own runner, on a private repository only: a deploy command runs on it.
 
+## Timer check: `.github/workflows/timer-check.yml`
+
+A gate: a pull request may not add a timer. It reads the pull request's own diff and counts, file by file, the timers the change adds and removes (`setInterval`, a cron library or cron line, a systemd timer unit, a repeating queue job, a database cron, an endless loop that sleeps). A file whose count rises fails the check. Comments, text inside quotes, tests and docs do not count, and a timer taken out of one file does not pay for a new one in another.
+
+The way through: the same pull request adds `docs/timer-approvals/<name>.md` with three lines:
+
+```
+<approver> said: <their words>
+When: 2027-01-01T09:30Z
+Files: src/jobs/export.js
+```
+
+An approval merged earlier does not count, and one that does not name the file does not count. Whenever a count rises, approved or not, the pull request gets the `hold` label, so a person checks the quoted words before it merges.
+
+### Add it to a repository
+
+```yaml
+name: Timer check
+on:
+  pull_request: {}
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  timer-check:
+    uses: SteveDeals/shared-workflows/.github/workflows/timer-check.yml@<commit sha>
+    with:
+      runs-on: '["self-hosted","<label>"]'   # a private repository, on its own runner
+      approver: '<first name of the person who may approve a timer>'
+```
+
+Inputs: `runs-on` (JSON, **required**), `approver` (**required**), `hold-label` (default `hold`). The check is named `timer-check / No new timer`. It does not see a timer hidden behind a helper function.
+
 ## Tests
 `node --test test/*.test.mjs` (the Test workflow runs it): the rules above, the real scan step in throwaway git repositories, and the real push-deploy steps (the input check, the deploy step with a fake command, the health check against a local server). Only the tests set `PUSH_DEPLOY_TEST=1`: it lets the health check use `http://127.0.0.1` and a short wait.
