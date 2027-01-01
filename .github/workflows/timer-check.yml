@@ -1,0 +1,291 @@
+# =============================================================================
+# timer-check.yml — no new timer in a pull request (reusable). A GATE.
+# =============================================================================
+#
+# A reusable workflow: a repository calls it with a short caller file, pinned to a commit of this repository
+# (README.md has the caller). It holds no secret.
+#
+# WHAT IT DOES. It reads the pull request's own diff (base...head) and counts, FILE BY FILE, the timers the
+# change adds and removes: setInterval, a cron library or a cron line, a systemd timer unit, a repeating queue
+# job, a database cron, an endless loop that sleeps. A file whose count RISES fails the check. A timer taken
+# out of one file does not pay for a new one in another. Comments, text inside quotes, tests and docs do not count.
+#
+# THE WAY THROUGH. A rise passes only when the SAME pull request adds docs/timer-approvals/<name>.md holding
+#   <approver> said: <their words>
+#   When: <UTC time, 2027-01-01T09:30Z>
+#   Files: <each file whose count rises, comma separated>
+# An approval merged earlier does not count, and an approval that does not name the file does not count.
+# Whenever a count rises, approved or not, the pull request gets the hold label, so a person checks the
+# quoted words against what the approver really said before it merges.
+#
+# WHAT IT IS NOT. It does not see a timer hidden behind a helper function, and it does not run on push.
+name: Timer check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'The runner, as JSON: "ubuntu-latest" (public repositories) or ["self-hosted","<label>"] (private repositories only). Required, no default: each caller states its runner.'
+        type: string
+        required: true
+      approver:
+        description: 'Whose words an approval file must quote: the line "<approver> said: ...".'
+        type: string
+        required: true
+      hold-label:
+        description: 'The label put on a pull request whose timer count rises.'
+        type: string
+        default: hold
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  timer-check:
+    name: No new timer
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No new timer in this pull request
+        id: check
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVER: ${{ inputs.approver }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Both commits must be here before the diff. The token is handed to git by a helper that reads it from
+          # the environment: it is never on a command line, in git's configuration or in a header we build.
+          askpass=$(mktemp)
+          printf '%s\n' '#!/bin/sh' 'case "$1" in Username*) echo x-access-token ;; *) printf "%s\n" "$GH_TOKEN" ;; esac' > "$askpass"
+          chmod 700 "$askpass"
+          for sha in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git fetch -q origin "$sha"
+            fi
+          done
+          rm -f "${askpass:?}"
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          # ---- timer rule: begin ----
+          CALLS = re.compile(r"\b(?:setInterval|createDailyJob|scrapeCache|scrapeValue|upsertJobScheduler|addRepeatable\w*)\s*\(|\bnew\s+CronJob\b|\brepeat\s*:\s*\{|^\s*-\s*cron\s*:|^\s*On(?:Calendar|UnitActiveSec|UnitInactiveSec|BootSec)\s*="
+                             r"|=\s*setInterval\s*(?:[;,]|$)")   # the timer under another name
+          # Read with the strings kept: SQL sits inside a string in a .js migration. Docker and compose health checks are
+          # NOT here, on purpose: they do no work of the application's.
+          SQL_CALLS = re.compile(r"\bcron\.schedule\s*\(|\bCREATE\s+EXTENSION\b[^;]*\bpg_cron\b", re.I)
+          # a cron library pulled in, whatever name its schedule() is given afterwards
+          IMPORT = re.compile(r"""(?:require\(\s*|\bfrom\s+|\bimport\s+)['"](?:node-cron|node-schedule|cron|croner)['"]""")
+          # An endless loop that sleeps is a timer written by hand. Counted when the loop and a sleep INSIDE ITS BODY are
+          # added in one hunk and the body has no way out: a wait that ends (return, break, throw, raise, exit: a lock
+          # wait with a deadline, a retry that checks after its sleep) is not a timer. A daemon with a way out is CI's.
+          LOOP = re.compile(r"\bwhile\s*\(\s*(?:true|1|!0)\s*\)|\bfor\s*\(\s*;\s*;\s*\)|^\s*while\s+(?:true|:|True|1)\s*(?:;|:|$)|\bloop\s*\{")
+          SLEEP = re.compile(r"\bsleep\s*\(|\bsetTimeout\s*\(|\bsetTimeoutFn\s*\(|^\s*sleep\s+\S|;\s*sleep\s+\S|\bdelay\s*\(", re.M)
+          WAY_OUT = re.compile(r"\b(?:return|break|throw|raise|exit)\b")
+          CODE = re.compile(r"\.(?:c|m)?[jt]s$|\.py$|\.sh$|\.timer$|\.ya?ml$|\.sql$")
+          SKIP = re.compile(r"(?:^|/)(?:tests?|__tests__|docs|node_modules)/|\.test\.|\.spec\.")
+          EXTRA_SKIP = None   # a caller may add paths of its own
+          COMMENT = re.compile(r"^\s*(?://|\*|/\*|#(?!!))")
+          HASH = re.compile(r"\.(?:py|sh|timer|ya?ml)$")
+          SLASH = re.compile(r"\.(?:c|m)?[jt]s$")
+
+          def skipped(f):
+              return bool(SKIP.search(f) or EXTRA_SKIP and EXTRA_SKIP.search(f))
+
+          def clean(f, body, keep_strings=False):
+              """The line as code: comments gone (// and /* */ in JS, # in Python, shell and YAML, -- in SQL), and the text
+              inside quotes gone too unless keep_strings. A word in a comment or in a log line is not a timer."""
+              hash_c, slash_c, sql_c = bool(HASH.search(f)), bool(SLASH.search(f)), f.endswith(".sql")
+              out, i, n = [], 0, len(body)
+              while i < n:
+                  c, two = body[i], body[i:i + 2]
+                  if slash_c and two == "//" or sql_c and two == "--" or hash_c and c == "#" and (i == 0 or body[i - 1].isspace()):
+                      break
+                  if (slash_c or sql_c) and two == "/*":
+                      k = body.find("*/", i + 2)
+                      if k < 0:
+                          break
+                      i = k + 2
+                      continue
+                  if c in "'\"`":
+                      k = i + 1
+                      while k < n and body[k] != c:
+                          k += 2 if body[k] == "\\" else 1
+                      out.append(body[i:k + 1] if keep_strings else c + c)
+                      i = k + 1
+                      continue
+                  out.append(c)
+                  i += 1
+              return "".join(out)
+
+          def count(f, body):
+              """How many timers one line of file f makes."""
+              if COMMENT.match(body):
+                  return 0
+              with_strings, code = clean(f, body, True), clean(f, body)
+              if IMPORT.search(with_strings):
+                  return 1
+              if re.search(r"\bfunction\s+\w+\s*\(|require\(", code) and not re.search(r"=\s*createDailyJob\(", code):
+                  return 0
+              return len(CALLS.findall(code)) + len(SQL_CALLS.findall(with_strings))
+
+          def body_of(f, lines, i, m):
+              """The lines of the loop that opens at lines[i] (match m): to its closing brace, its `done`, or the end of its
+              indented block. A loop that does not close inside the hunk runs to the hunk's end."""
+              first = lines[i][m.start():]
+              if f.endswith(".py"):
+                  ind = len(lines[i]) - len(lines[i].lstrip())
+                  out = [first]
+                  for l in lines[i + 1:]:
+                      if l.strip() and len(l) - len(l.lstrip()) <= ind:
+                          break
+                      out.append(l)
+                  return out
+              if f.endswith(".sh") or re.match(r"\s*while\s+(?:true|:)\b", lines[i]):
+                  out, depth = [], 0
+                  for l in [first] + lines[i + 1:]:
+                      out.append(l)
+                      depth += len(re.findall(r"(?:^|[;\s])do(?:\s|$)", l)) - len(re.findall(r"(?:^|[;\s])done\b", l))
+                      if depth <= 0 and re.search(r"(?:^|[;\s])done\b", l):
+                          break
+                  return out
+              out, depth, opened = [], 0, False
+              for k, l in enumerate([first] + lines[i + 1:]):
+                  out.append(l)
+                  for c in l:
+                      if c == "{":
+                          depth, opened = depth + 1, True
+                      elif c == "}":
+                          depth -= 1
+                  if opened and depth <= 0:
+                      break
+                  if not opened and k >= 1:      # a loop of one statement, no braces
+                      break
+              return out
+
+          def loops(f, lines):
+              """How many endless loops that sleep, with no way out, these lines of one hunk make."""
+              code, n = [clean(f, l) for l in lines if not COMMENT.match(l)], 0
+              for i, l in enumerate(code):
+                  m = LOOP.search(l)
+                  if m:
+                      body = "\n".join(body_of(f, code, i, m))
+                      if SLEEP.search(body) and not WAY_OUT.search(body):
+                          n += 1
+              return n
+
+          def net_timers(diff):
+              """{file: added - removed} of timers in a unified diff. Judged PER FILE by the caller: a timer taken out of
+              one file does not pay for a new one in another. Run git with -M so a renamed file is one file."""
+              out, f, head, hunk = {}, None, False, {"+": [], "-": []}
+              def close():
+                  if f and CODE.search(f) and not skipped(f):
+                      n = loops(f, hunk["+"]) - loops(f, hunk["-"])
+                      if n:
+                          out[f] = out.get(f, 0) + n
+                  hunk["+"], hunk["-"] = [], []
+              for line in diff.splitlines():
+                  if line.startswith("diff --git "):
+                      close()
+                      head, f = True, None
+                      continue
+                  if line.startswith("@@"):
+                      close()
+                      head = False
+                      continue
+                  if head:
+                      # only here is '--- ' or '+++ ' a file name: in a hunk, a removed SQL comment line also starts '--- '
+                      if line.startswith("+++ ") or line.startswith("--- "):
+                          p = line[4:].strip()
+                          if p != "/dev/null":
+                              f = re.sub(r"^[ab]/", "", p)
+                      continue
+                  if not f or line[:1] not in "+-" or not CODE.search(f) or skipped(f):
+                      continue
+                  body = line[1:]
+                  hunk[line[0]].append(body)
+                  n = count(f, body)
+                  if n:
+                      out[f] = out.get(f, 0) + (n if line[0] == "+" else -n)
+              close()
+              return out
+          # ---- timer rule: end ----
+
+          APPROVALS = "docs/timer-approvals/"
+
+          def git(*a):
+              r = subprocess.run(["git", *a], capture_output=True, text=True)
+              if r.returncode != 0:
+                  sys.exit(f"timer-check: git {' '.join(a[:3])} failed: {r.stderr.strip()[:300]}")
+              return r.stdout
+
+          def approvals(base, head, approver):
+              """{file: approval path} from the approval files THIS pull request adds. Each needs the approver's
+              words, a UTC time and the files it covers."""
+              out, bad = {}, []
+              for p in git("diff", "--diff-filter=A", "--name-only", f"{base}...{head}", "--", APPROVALS).split("\n"):
+                  if not p.endswith(".md"):
+                      continue
+                  text = git("show", f"{head}:{p}")
+                  said = re.search(r"^" + re.escape(approver) + r" said:\s*\S", text, re.M)
+                  when = re.search(r"^When:\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z\s*$", text, re.M)
+                  files = re.search(r"^Files:\s*(\S.*)$", text, re.M)
+                  if not (said and when and files):
+                      bad.append(f"{p}: needs three lines: '{approver} said: ...', 'When: <UTC time like 2027-01-01T09:30Z>', 'Files: <paths>'")
+                      continue
+                  for f in files.group(1).split(","):
+                      if f.strip():
+                          out[f.strip()] = p
+              return out, bad
+
+          def main():
+              base, head, approver = os.environ["BASE_SHA"], os.environ["HEAD_SHA"], os.environ["APPROVER"].strip()
+              if not approver:
+                  sys.exit("timer-check: the caller must say whose words an approval quotes (input: approver)")
+              risen = {f: n for f, n in net_timers(git("diff", "-U0", "-M", f"{base}...{head}")).items() if n > 0}
+              if not risen:
+                  print("No file of this pull request gains a timer.")
+                  return 0
+              with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a") as o:
+                  o.write("hold=true\n")
+              ok, bad = approvals(base, head, approver)
+              missing = {f: n for f, n in risen.items() if f not in ok}
+              for f, n in sorted(risen.items()):
+                  print(f"+{n} timer(s): {f}" + (f"   approval: {ok[f]}" if f in ok else "   NO APPROVAL"))
+              for b in bad:
+                  print("approval not read: " + b)
+              if missing:
+                  print(f"REFUSED: this pull request adds a timer with no approval. Announce the change in the write that makes "
+                        f"it instead of asking on a timer. Only if that cannot work: add {APPROVALS}<name>.md to THIS pull request with "
+                        f"'{approver} said: <their words>', 'When: <UTC time>' and 'Files: {', '.join(sorted(missing))}'.")
+                  return 1
+              print(f"Every new timer carries an approval added in this pull request. It is held until a person has "
+                    f"checked the quoted words against what {approver} said.")
+              return 0
+
+          sys.exit(main())
+          PY
+      - name: Hold a pull request whose timer count rises
+        if: always() && steps.check.outputs.hold == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          LABEL: ${{ inputs.hold-label }}
+        run: |
+          # Whether approved or refused, a person reads it before it merges. FAILS CLOSED: if the label cannot
+          # be put on (a pull request from a fork has a read-only token), this step fails, so an approved timer
+          # never stands green without its hold.
+          body=$(python3 -c 'import json,os; print(json.dumps({"labels":[os.environ["LABEL"]]}))')
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$REPO/issues/$PR/labels" -d "$body" || true)
+          if [ "$code" = 200 ]; then echo "label '$LABEL' is on pull request #$PR"
+          else echo "::error::could not put the label '$LABEL' on #$PR (HTTP $code). A pull request whose timer count rises must be held: add the label by hand and run this again."; exit 1; fi
