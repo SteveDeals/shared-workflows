@@ -61,12 +61,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Both commits must be here before the diff. The token is handed to git by a helper that reads it from
+          # the environment: it is never on a command line, in git's configuration or in a header we build.
+          askpass=$(mktemp)
+          printf '%s\n' '#!/bin/sh' 'case "$1" in Username*) echo x-access-token ;; *) printf "%s\n" "$GH_TOKEN" ;; esac' > "$askpass"
+          chmod 700 "$askpass"
           for sha in "$BASE_SHA" "$HEAD_SHA"; do
             if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
-              auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-              git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q origin "$sha"
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git fetch -q origin "$sha"
             fi
           done
+          rm -f "${askpass:?}"
           python3 - <<'PY'
           import os, re, subprocess, sys
 
@@ -275,11 +280,12 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           LABEL: ${{ inputs.hold-label }}
         run: |
-          # Whether approved or refused, a person reads it before it merges. A pull request from a fork has a
-          # read-only token: then this says so and the check above has already given its answer.
+          # Whether approved or refused, a person reads it before it merges. FAILS CLOSED: if the label cannot
+          # be put on (a pull request from a fork has a read-only token), this step fails, so an approved timer
+          # never stands green without its hold.
           body=$(python3 -c 'import json,os; print(json.dumps({"labels":[os.environ["LABEL"]]}))')
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/$REPO/issues/$PR/labels" -d "$body" || true)
           if [ "$code" = 200 ]; then echo "label '$LABEL' is on pull request #$PR"
-          else echo "::warning::could not put the label '$LABEL' on #$PR (HTTP $code): add it by hand"; fi
+          else echo "::error::could not put the label '$LABEL' on #$PR (HTTP $code). A pull request whose timer count rises must be held: add the label by hand and run this again."; exit 1; fi

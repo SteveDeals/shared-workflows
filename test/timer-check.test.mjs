@@ -129,3 +129,61 @@ test("two timers, one approved: refused, and it says which one has none", () => 
   assert.equal(r.code, 1, r.text);
   assert.match(r.text, /src\/b\.js\s+NO APPROVAL/); assert.match(r.text, /src\/a\.js\s+approval:/);
 });
+
+// The label step's shell script, as the runner sees it.
+function holdScript() {
+  const lines = wf.split("\n");
+  const name = lines.findIndex((l) => l.includes("name: Hold a pull request whose timer count rises"));
+  const start = lines.findIndex((l, i) => i > name && /^ {8}run: \|$/.test(l));
+  const out = [];
+  for (const l of lines.slice(start + 1)) {
+    if (l.trim() && !l.startsWith("          ")) break;
+    out.push(l.slice(10));
+  }
+  return out.join("\n");
+}
+function hold(httpCode) {
+  const dir = mkdtempSync(join(tmpdir(), "timer-hold-"));
+  try {
+    // a stand-in for curl: prints the HTTP code the step asks for with -w, and records that it was called
+    writeFileSync(join(dir, "curl"), `#!/bin/sh\necho called >> "${dir}/calls"\nprintf '%s' '${httpCode}'\n`, { mode: 0o755 });
+    return spawnSync("bash", ["-c", holdScript()], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, GH_TOKEN: "t", REPO: "o/r", PR: "5", LABEL: "hold" },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("the hold label fails CLOSED: when it cannot be put on, the step fails, so an approved timer is never green without its hold", () => {
+  const ok = hold("200");
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(ok.stdout, /label 'hold' is on pull request #5/);
+  for (const code of ["403", "404", "000", ""]) {
+    const r = hold(code);
+    assert.equal(r.status, 1, `HTTP ${code} must fail: ${r.stdout}`);
+    assert.match(r.stdout, /::error::could not put the label/);
+  }
+  assert.match(wf, /if: always\(\) && steps\.check\.outputs\.hold == 'true'/, "it runs when the check passed AND when it failed");
+});
+
+test("the token reaches git through a helper that reads the environment: never a header, a command line or git's configuration", () => {
+  assert.doesNotMatch(wf, /extraheader|base64|AUTHORIZATION: basic/i);
+  assert.match(wf, /GIT_ASKPASS="\$askpass" GIT_TERMINAL_PROMPT=0 git fetch -q origin "\$sha"/);
+  assert.match(wf, /rm -f "\$\{askpass:\?\}"/, "and the helper is removed");
+  // the helper itself: asked for a user name it says x-access-token, asked for a password it prints the token
+  const line = wf.split("\n").find((l) => l.includes("Username*"));
+  const body = line.match(/printf '%s\\n' '(#!\/bin\/sh)' '(.*)' > "\$askpass"/);
+  assert.ok(body, "the helper is written by one printf");
+  const dir = mkdtempSync(join(tmpdir(), "timer-askpass-"));
+  try {
+    writeFileSync(join(dir, "a"), `${body[1]}\n${body[2]}\n`, { mode: 0o700 });
+    const ask = (q) => spawnSync(join(dir, "a"), [q], { encoding: "utf8", env: { ...process.env, GH_TOKEN: "tok-123" } }).stdout.trim();
+    assert.equal(ask("Username for 'https://github.com': "), "x-access-token");
+    assert.equal(ask("Password for 'https://x-access-token@github.com': "), "tok-123");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
